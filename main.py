@@ -107,8 +107,28 @@ class BotManager:
     def add(self):
         if self._login and not self._login.done():
             log.info("lttk", "there is already a QR waiting, type 'cancel' to leave it")
-            return
+            return False
         self._login = asyncio.create_task(self._add())
+        return True
+
+    async def restart_login(self) -> bool:
+        """Cancel any QR login in progress and start a fresh one.
+
+        The panel's "Pedir QR" button needs this: when a session drops
+        (logged_out) no QR loop is running, and when one is running its
+        QR may already be expired on screen. Either way a brand-new QR
+        must be generated instead of waiting for the old one to expire.
+        """
+        if any(c.status().get("connected") for c in self.clients.values()):
+            return False
+        if self._login and not self._login.done():
+            self._login.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(self._login), timeout=5)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+        self._login = None
+        return self.add()
 
     def cancel_add(self) -> bool:
         return bool(self._login and self._login.cancel())

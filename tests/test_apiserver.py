@@ -24,6 +24,10 @@ class Manager:
     def stop(self, name):
         return name in self.clients
 
+    async def restart_login(self):
+        self.login_restarts = getattr(self, "login_restarts", 0) + 1
+        return True
+
 
 def serve(bot, scenario):
     async def go():
@@ -431,3 +435,13 @@ def test_bubbles_banners_and_background(bot):
     assert calls == [("text", ("7", "hi"), {"msg": None, "mentions": None, "bubble": "mexico"}), ("pet", ("7",), {}),
                      ("comment", ("7", "1", "2"), {}), ("banner", ("7", "Menu", "b", None, "1"), {}),
                      ("background", ("7", b"jpg"), {}), ("background", ("7", None), {})]
+
+
+def test_login_qr_restarts_login(bot):
+    async def scenario(server, c):
+        assert (await c.post("/api/login/qr")).status == 401
+        r = await c.post("/api/login/qr", headers=AUTH)
+        assert r.status == 200
+        assert (await r.json())["state"] == "qr"
+        assert server._manager.login_restarts == 1
+    serve(bot, scenario)

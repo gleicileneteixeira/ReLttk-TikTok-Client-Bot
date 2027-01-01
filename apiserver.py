@@ -74,6 +74,7 @@ class ApiServer:
             web.get("/api/sessions", self.sessions),
             web.post("/api/sessions/{name}/start", self.session_start),
             web.post("/api/sessions/{name}/stop", self.session_stop),
+            web.post("/api/login/qr", self.login_qr),
             web.get("/api/conversations", self.conversations),
             web.get("/api/conversations/info", self.info),
             web.get("/api/conversations/members", self.members),
@@ -294,6 +295,11 @@ class ApiServer:
 
     async def sessions(self, request):
         return _reply(sessions=self._manager.status())
+
+    async def login_qr(self, request):
+        if not await self._manager.restart_login():
+            raise web.HTTPConflict(reason="already connected; no QR login needed")
+        return _reply(200, state="qr")
 
     async def session_start(self, request):
         name = request.match_info["name"]
