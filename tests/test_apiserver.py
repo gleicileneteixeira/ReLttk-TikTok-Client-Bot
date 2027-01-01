@@ -28,6 +28,10 @@ class Manager:
         self.login_restarts = getattr(self, "login_restarts", 0) + 1
         return True
 
+    async def delete_session_and_restart(self):
+        self.session_deletes = getattr(self, "session_deletes", 0) + 1
+        return ["me"]
+
 
 def serve(bot, scenario):
     async def go():
@@ -483,4 +487,14 @@ def test_login_code_without_waiting_is_conflict(bot, monkeypatch):
         r = await c.post("/api/login/code", headers=AUTH, json={"code": "123456"})
         assert r.status == 409
         assert "123456" not in await r.text()
+    serve(bot, scenario)
+
+
+def test_delete_session_route(bot):
+    async def scenario(server, c):
+        assert (await c.post("/api/login/delete-session")).status == 401
+        r = await c.post("/api/login/delete-session", headers=AUTH, json={})
+        assert r.status == 200
+        data = await r.json()
+        assert data["state"] == "qr" and data["deleted"] == 1
     serve(bot, scenario)

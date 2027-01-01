@@ -323,6 +323,26 @@ def list_sessions() -> list[str]:
         return []
 
 
+def delete_sessions() -> list[str]:
+    """Delete only the saved TikTok session files (session/*.json).
+
+    Nothing else is touched: no conversations, no panel/bridge data.
+    Used by the panel's "Excluir sessão e gerar novo QR" when a stuck
+    session/verification keeps the QR from coming back.
+    """
+    deleted = []
+    for name in list_sessions():
+        try:
+            os.remove(os.path.join(_SESSION_DIR, f"{name}.json"))
+            deleted.append(name)
+        except OSError as e:
+            _log.warn("qrlogin", f"couldn't delete session {name}.json: {e}")
+    _clear_verify()
+    if deleted:
+        _log.info("qrlogin", f"deleted {len(deleted)} saved session(s) from the panel")
+    return deleted
+
+
 def _pkg_name() -> str:
     return os.path.basename(os.path.dirname(os.path.abspath(__file__)))
 

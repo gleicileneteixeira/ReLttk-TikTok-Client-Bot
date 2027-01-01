@@ -7,7 +7,7 @@ import threading
 _lock = threading.Lock()
 _prompt = threading.Lock()
 _state: dict = {"started": False, "ended": False, "answer": None, "listener": None,
-                "prompt": "", "kind": ""}
+                "prompt": "", "kind": "", "queued": {}}
 
 
 class Cancelled(Exception):
@@ -19,7 +19,7 @@ def _deliver(line: str | None):
         if line is None:
             _state["ended"] = True
         answer, listener = _state["answer"], _state["listener"]
-    if answer:
+    if answer and line is not None:
         answer.put(line)
     if listener and (line is None or not answer):
         loop, lines = listener
@@ -116,6 +116,23 @@ def pending_prompt() -> dict:
                 "kind": _state.get("kind") or ""}
 
 
+def queue_answer(line: str, kind: str) -> bool:
+    """Queue a panel answer for the next ask() of this kind.
+
+    The panel can click in the gap between the verify state being
+    published (waiting=resend/choice/code) and the login thread
+    registering its ask(); without this the click hit "nothing is
+    waiting" and did nothing, even though verification was on screen.
+    Only resend/choice answers are queued -- never a code, which
+    could go stale and be consumed by a later prompt.
+    """
+    if not kind or (kind == "code" and line != "resend"):
+        return False
+    with _lock:
+        _state.setdefault("queued", {})[kind] = str(line)
+    return True
+
+
 def submit_answer(line: str, kind: str | None = None) -> bool:
     """Deliver an answer from the panel to a waiting ask().
 
@@ -140,8 +157,11 @@ def ask(prompt: str, stop: threading.Event | None = None, hidden: bool = False,
     answer: queue.Queue = queue.Queue()
     try:
         with _lock:
-            if _state["ended"]:
-                raise EOFError("there is no terminal to type in")
+            queued = _state.setdefault("queued", {}).pop(kind, None) if kind else None
+            if queued is not None:
+                return queued
+            # No terminal (Docker stdin closed/EOF) must not kill the
+            # verification: the panel answers through submit_answer().
             _state["answer"] = answer
             _state["prompt"] = prompt
             _state["kind"] = kind

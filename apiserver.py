@@ -75,6 +75,7 @@ class ApiServer:
             web.post("/api/sessions/{name}/start", self.session_start),
             web.post("/api/sessions/{name}/stop", self.session_stop),
             web.post("/api/login/qr", self.login_qr),
+            web.post("/api/login/delete-session", self.login_delete_session),
             web.get("/api/login/state", self.login_state),
             web.post("/api/login/code", self.login_code),
             web.post("/api/login/press", self.login_press),
@@ -305,6 +306,10 @@ class ApiServer:
             raise web.HTTPConflict(reason="already connected; no QR login needed")
         return _reply(200, state="qr")
 
+    async def login_delete_session(self, request):
+        deleted = await self._manager.delete_session_and_restart()
+        return _reply(200, state="qr", deleted=len(deleted))
+
     async def login_state(self, request):
         verify = _qrlogin.verify_state()
         connected = any(s.get("connected") for s in self._manager.status())
@@ -331,12 +336,15 @@ class ApiServer:
         except (TypeError, ValueError):
             raise BadRequest("index must be a number") from None
         pending = _console.pending_prompt()
-        if pending.get("kind") == "choice":
-            if not _console.submit_answer(str(index + 1), kind="choice"):
+        kind = pending.get("kind") or _qrlogin.verify_state().get("waiting") or ""
+        if kind == "choice":
+            if not (_console.submit_answer(str(index + 1), kind="choice")
+                    or _console.queue_answer(str(index + 1), "choice")):
                 raise web.HTTPConflict(reason="no verification choice is waiting")
-        elif pending.get("kind") in ("resend", "code"):
+        elif kind in ("resend", "code"):
             # Button press while waiting for the code = send it again.
-            if not _console.submit_answer("resend", kind=pending["kind"]):
+            if not (_console.submit_answer("resend", kind=kind)
+                    or _console.queue_answer("resend", kind)):
                 raise web.HTTPConflict(reason="no verification is waiting")
         else:
             raise web.HTTPConflict(reason="no verification button is waiting")
@@ -346,15 +354,20 @@ class ApiServer:
         """Panel's "Enviar código por email": choose the email method
         when TikTok lists options, otherwise resend the code."""
         pending = _console.pending_prompt()
-        if pending.get("kind") == "choice":
+        # Condition is the verify state on screen, not only the ask()
+        # registration: a click in between must queue, not vanish.
+        kind = pending.get("kind") or _qrlogin.verify_state().get("waiting") or ""
+        if kind == "choice":
             buttons = _qrlogin.verify_state().get("buttons") or []
             email = next((b for b in buttons if b.get("type") == "email"), None)
             if email is None:
                 raise web.HTTPConflict(reason="email verification is not offered")
-            if not _console.submit_answer(str(int(email["i"]) + 1), kind="choice"):
+            if not (_console.submit_answer(str(int(email["i"]) + 1), kind="choice")
+                    or _console.queue_answer(str(int(email["i"]) + 1), "choice")):
                 raise web.HTTPConflict(reason="no verification choice is waiting")
-        elif pending.get("kind") in ("resend", "code"):
-            if not _console.submit_answer("resend", kind=pending["kind"]):
+        elif kind in ("resend", "code"):
+            if not (_console.submit_answer("resend", kind=kind)
+                    or _console.queue_answer("resend", kind)):
                 raise web.HTTPConflict(reason="no verification is waiting")
         else:
             raise web.HTTPConflict(reason="no email verification is waiting")

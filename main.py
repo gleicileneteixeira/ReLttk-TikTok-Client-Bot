@@ -128,7 +128,28 @@ class BotManager:
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
         self._login = None
+        qrlogin._clear_verify()
         return self.add()
+
+    async def delete_session_and_restart(self) -> list[str]:
+        """Panel: delete the saved session and generate a fresh QR.
+
+        Cancels any QR/verification login in progress, stops running
+        clients, deletes only session/*.json, then starts a new QR
+        login. Conversations and bridge/ATTO data are not touched.
+        """
+        if self._login and not self._login.done():
+            self._login.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(self._login), timeout=5)
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                pass
+        self._login = None
+        for name in list(self.clients):
+            self.stop(name)
+        deleted = qrlogin.delete_sessions()
+        self.add()
+        return deleted
 
     def cancel_add(self) -> bool:
         return bool(self._login and self._login.cancel())

@@ -246,10 +246,9 @@ async def go():
     print("code", code, flush=True)
     print("got", await lines.get(), flush=True)
     print("end", await lines.get(), flush=True)
-    try:
-        await asyncio.to_thread(console.ask, "again: ")
-    except EOFError:
-        print("eof", flush=True)
+    # No terminal (EOF) no longer kills ask(): the panel answers.
+    threading.Timer(0.2, lambda: console.submit_answer("panel")).start()
+    print("again", await asyncio.to_thread(console.ask, "again: "), flush=True)
 asyncio.run(go())
 """
 
@@ -270,7 +269,7 @@ def test_codes_and_commands_dont_mix():
     assert p.stdout.readline() == "code 1234\n"
     p.stdin.write("stop\n")
     p.stdin.close()
-    assert p.stdout.read() == "got stop\nend None\neof\n" and p.wait(5) == 0
+    assert p.stdout.read() == "got stop\nend None\nagain: again panel\n" and p.wait(5) == 0
 
 
 def test_waiting_for_a_code_can_be_cancelled(monkeypatch):
@@ -347,3 +346,45 @@ def test_console_submit_answer_only_waiting_kind(monkeypatch):
     assert console.submit_answer("123456", kind="code") is True
     t.join(2)
     assert result == ["123456"]
+
+
+def test_ask_survives_stdin_eof_and_panel_answers(monkeypatch):
+    # Docker sem terminal: stdin fecha (ended=True) e a verificação
+    # não pode morrer -- o painel responde pelo submit_answer.
+    monkeypatch.setattr(console, "_start", lambda: False)
+    monkeypatch.setitem(console._state, "ended", True)
+    monkeypatch.setitem(console._state, "queued", {})
+    result = []
+    t = threading.Thread(
+        target=lambda: result.append(console.ask("resend: ", kind="resend")))
+    t.start()
+    for _ in range(50):
+        if console.pending_prompt()["kind"] == "resend":
+            break
+        time.sleep(0.02)
+    assert console.submit_answer("resend", kind="resend") is True
+    t.join(2)
+    assert result == ["resend"]
+
+
+def test_queued_resend_consumed_by_next_ask(monkeypatch):
+    # Clique no gap entre estado verify publicado e ask registrado:
+    # enfileira e o próximo ask consome, sem sumir.
+    monkeypatch.setattr(console, "_start", lambda: False)
+    monkeypatch.setitem(console._state, "ended", False)
+    monkeypatch.setitem(console._state, "queued", {})
+    assert console.queue_answer("resend", "resend") is True
+    assert console.ask("resend: ", kind="resend") == "resend"
+    # Código nunca enfileira (poderia ficar velho).
+    assert console.queue_answer("123456", "code") is False
+
+
+def test_delete_sessions_only_session_files(sessions):
+    (sessions / "me.json").write_text('{"sessionid": "x"}')
+    (sessions / "keep.txt").write_text("keep")
+    qr._set_verify(waiting="resend", error="maximum attempts")
+    assert qr.delete_sessions() == ["me"]
+    assert not (sessions / "me.json").exists()
+    assert (sessions / "keep.txt").exists()
+    assert qr.verify_state() == {}
+    assert qr.delete_sessions() == []
