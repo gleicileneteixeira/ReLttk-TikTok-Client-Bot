@@ -290,3 +290,60 @@ def test_console_without_input(monkeypatch):
         monkeypatch.setattr(console, "_state", {"started": False, "ended": False, "answer": None, "listener": None})
         return await asyncio.wait_for(console.listen().get(), 2)
     assert asyncio.run(go()) is None
+
+
+def test_2fa_email_send_failure_waits_resend_then_code(monkeypatch):
+    """Rate limit ao enviar não mata o login: aguarda reenviar (botão
+    do painel), código errado volta ao campo, certo conclui."""
+    import http.cookiejar
+    answers = iter(["resend", "000000", "123456"])
+    kinds = []
+    monkeypatch.setattr(qr, "_ask",
+                        lambda prompt, stop, kind="": kinds.append(kind) or next(answers))
+    monkeypatch.setattr(qr, "_sign", lambda query, body="", token="": "signed")
+    responses = iter([
+        {"message": "error", "data": {"description": "maximum number of attempts"}},
+        {"message": "success"},
+        {"message": "error", "data": {"description": "wrong code"}},
+        {"message": "success"},
+    ])
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(next(responses)).encode()
+
+    class Opener:
+        def open(self, req, timeout=0):
+            return Resp()
+
+    methods = [{"type": qr._2FA_EMAIL, "pseudo_id": "p1", "info": "g***@x.com"}]
+    qr._clear_verify()
+    ok = qr._handle_2fa(Opener(), http.cookiejar.CookieJar(), "ticket",
+                        "123", methods, "", threading.Event())
+    assert ok is True
+    assert kinds == ["resend", "code", "code"]
+    assert qr.verify_state() == {}
+
+
+def test_console_submit_answer_only_waiting_kind(monkeypatch):
+    monkeypatch.setattr(console, "_start", lambda: False)
+    monkeypatch.setitem(console._state, "ended", False)
+    result = []
+    t = threading.Thread(
+        target=lambda: result.append(console.ask("code: ", kind="code")))
+    t.start()
+    for _ in range(50):
+        if console.pending_prompt()["waiting"]:
+            break
+        time.sleep(0.02)
+    assert console.pending_prompt()["kind"] == "code"
+    assert console.submit_answer("999999", kind="choice") is False
+    assert console.submit_answer("123456", kind="code") is True
+    t.join(2)
+    assert result == ["123456"]

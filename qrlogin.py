@@ -409,15 +409,51 @@ def _parse_2fa(raw_headers) -> tuple[str, list[dict]]:
             return conf.get("passport_ticket", ""), methods
     return "", []
 
+# Estado da verificação (2FA) para o painel/API: só método mascarado,
+# botões e erro — nunca código, senha, ticket ou pseudo_id.
+_verify_lock = threading.Lock()
+_verify_state: dict = {}
 
-def _ask(prompt: str, stop: threading.Event | None) -> str:
-    answer = _console.ask(prompt, stop).strip()
+
+def _set_verify(**kw):
+    with _verify_lock:
+        _verify_state.update(kw)
+
+
+def _clear_verify():
+    with _verify_lock:
+        _verify_state.clear()
+
+
+def verify_state() -> dict:
+    with _verify_lock:
+        state = dict(_verify_state)
+        if state:
+            state["buttons"] = [dict(b) for b in state.get("buttons") or []]
+    if state:
+        state["pending"] = _console.pending_prompt()
+    return state
+
+
+def _ask(prompt: str, stop: threading.Event | None, kind: str = "") -> str:
+    answer = _console.ask(prompt, stop, kind=kind).strip()
     if answer.lower() in ("stop", "cancel"):
         raise _console.Cancelled("cancelled")
     return answer
 
 
+def _method_buttons(methods: list[dict]) -> list[dict]:
+    kinds = {_2FA_SMS: "sms", _2FA_EMAIL: "email", _2FA_PASSWORD: "password"}
+    return [{"i": i, "type": kinds.get(m["type"], ""),
+             "label": f"{_2FA_LABELS[m['type']]} {m.get('info') or ''}".strip(),
+             "info": m.get("info") or "",
+             "rate_limited": bool(m.get("is_rate_limited"))}
+            for i, m in enumerate(methods)]
+
+
 def _choose_2fa(methods: list[dict], stop: threading.Event | None = None) -> dict:
+    _set_verify(buttons=_method_buttons(methods), waiting="choice",
+                needs_code=True, error="")
     if len(methods) == 1:
         return methods[0]
     _log.info("qrlogin", "how do you want to verify it's you?")
@@ -425,7 +461,7 @@ def _choose_2fa(methods: list[dict], stop: threading.Event | None = None) -> dic
         limited = " (limited by TikTok right now)" if m.get("is_rate_limited") else ""
         _log.info("qrlogin", f"  {i}. {_2FA_LABELS[m['type']]} {m.get('info') or ''}".rstrip() + limited)
     while True:
-        choice = _ask(f"[qrlogin] option (1-{len(methods)}): ", stop)
+        choice = _ask(f"[qrlogin] option (1-{len(methods)}): ", stop, kind="choice")
         if choice.isdecimal() and 1 <= int(choice) <= len(methods):
             return methods[int(choice) - 1]
 
@@ -488,29 +524,61 @@ def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict]
 
     try:
         method = _choose_2fa(methods, stop)
+        _set_verify(waiting="sending", method=_method_buttons([method])[0],
+                    needs_code=method["type"] != _2FA_PASSWORD, error="")
         if method["type"] == _2FA_PASSWORD:
-            password = _console.ask("[qrlogin] TikTok password (hidden): ", stop, hidden=True)
+            _set_verify(waiting="password", needs_code=False)
+            password = _console.ask("[qrlogin] TikTok password (hidden): ", stop,
+                                    hidden=True, kind="password")
             r = _authenticate(5, f"&password={_mix(password)}") if password else {"message": "empty password"}
+            if r.get("message") != "success":
+                _log.error("qrlogin", f"2FA: not verified: {_why(r)}")
+                _set_verify(waiting="failed", error=_why(r))
+                return False
         else:
+            # Código por e-mail/SMS: o painel mostra campo + botão
+            # "Enviar código por email" (reenviar). Falha ao enviar
+            # (ex.: excesso de tentativas) NÃO mata o login: fica
+            # aguardando ela tocar em reenviar, com o erro visível.
+            # Código recusado também volta para o campo, sem reenviar
+            # sozinho. Só ação dela dispara nova tentativa.
             while True:
+                _set_verify(waiting="sending", error="")
                 r = _authenticate(3)
                 if r.get("message") != "success":
                     _log.error("qrlogin", f"2FA: error sending code: {_why(r)}")
+                    _set_verify(waiting="resend", error=_why(r), needs_code=True)
+                    answer = _ask("[qrlogin] type 'resend' to send the code again "
+                                  "(or 'cancel'): ", stop, kind="resend")
+                    if answer.lower() == "resend":
+                        continue
                     return False
                 _log.ok("qrlogin", f"2FA: code sent to {method.get('info') or 'the registered email/phone'}")
-                code = _ask("[qrlogin] enter the verification code (or 'resend', 'cancel'): ", stop)
-                if code.lower() != "resend":
-                    break
-            r = _authenticate(4, f"&code={_mix(code)}") if code else {"message": "empty code"}
+                _set_verify(waiting="code", error="", needs_code=True,
+                            sent_to=method.get("info") or "")
+                while True:
+                    code = _ask("[qrlogin] enter the verification code "
+                                "(or 'resend', 'cancel'): ", stop, kind="code")
+                    if code.lower() == "resend":
+                        break
+                    r = _authenticate(4, f"&code={_mix(code)}") if code else {"message": "empty code"}
+                    if r.get("message") == "success":
+                        _log.ok("qrlogin", "2FA: verification successful")
+                        _clear_verify()
+                        return True
+                    _log.error("qrlogin", f"2FA: not verified: {_why(r)}")
+                    _set_verify(waiting="code", error=_why(r), needs_code=True)
+                # 'resend' no campo do código: volta a enviar.
+    except _console.Cancelled:
+        _clear_verify()
+        raise
     except Exception as e:
         _log.error("qrlogin", f"2FA: {type(e).__name__}: {e}")
-        return False
-    if r.get("message") != "success":
-        _log.error("qrlogin", f"2FA: not verified: {_why(r)}")
+        _set_verify(waiting="failed", error=str(e))
         return False
     _log.ok("qrlogin", "2FA: verification successful")
+    _clear_verify()
     return True
-
 
 def _try_login(did: str, stop: threading.Event, account: str = "") -> dict | None:
     jar = http.cookiejar.CookieJar()
@@ -650,9 +718,14 @@ def _try_login(did: str, stop: threading.Event, account: str = "") -> dict | Non
                         _log.error("qrlogin", "TikTok asks for identity verification but didn't say how to do it")
                         raise _TwoFAFailed()
                     _log.warn("qrlogin", "2FA required (identity verification)")
+                    _set_verify(state="verify", waiting="choice",
+                                buttons=_method_buttons(methods),
+                                needs_code=True, error="")
                     passport_ticket_for_poll = passport_ticket
                     stop.wait(random.uniform(1, 2))
                     if not _handle_2fa(opener, jar, passport_ticket, did, methods, ms_token, stop):
+                        if verify_state().get("waiting") != "failed":
+                            _clear_verify()
                         raise _TwoFAFailed()
                     ms_token = next((c.value for c in jar if c.name == "msToken"), ms_token)
                     continue

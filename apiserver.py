@@ -6,7 +6,7 @@ import secrets
 
 from aiohttp import WSMsgType, web
 
-from . import log as _log
+from . import console as _console, log as _log, qrlogin as _qrlogin
 from .client import SendError
 from .core import builder
 from .core.http import TikTokError
@@ -75,6 +75,10 @@ class ApiServer:
             web.post("/api/sessions/{name}/start", self.session_start),
             web.post("/api/sessions/{name}/stop", self.session_stop),
             web.post("/api/login/qr", self.login_qr),
+            web.get("/api/login/state", self.login_state),
+            web.post("/api/login/code", self.login_code),
+            web.post("/api/login/press", self.login_press),
+            web.post("/api/login/email", self.login_email),
             web.get("/api/conversations", self.conversations),
             web.get("/api/conversations/info", self.info),
             web.get("/api/conversations/members", self.members),
@@ -300,6 +304,61 @@ class ApiServer:
         if not await self._manager.restart_login():
             raise web.HTTPConflict(reason="already connected; no QR login needed")
         return _reply(200, state="qr")
+
+    async def login_state(self, request):
+        verify = _qrlogin.verify_state()
+        connected = any(s.get("connected") for s in self._manager.status())
+        state = "verify" if verify else ("connected" if connected else "qr")
+        return _reply(200, state=state, verify=verify,
+                      pending=_console.pending_prompt())
+
+    async def login_code(self, request):
+        # The code goes straight to the waiting login thread: never
+        # logged, stored, or echoed in the reply/error.
+        body = await self._body(request, "code")
+        code = "".join(ch for ch in str(body["code"]) if ch.isdigit())
+        if not 4 <= len(code) <= 12:
+            raise BadRequest("code must have 4 to 12 digits")
+        if not _console.submit_answer(code, kind="code"):
+            raise web.HTTPConflict(
+                reason="no verification code is being waited for right now")
+        return _reply(200, state="verify", outcome="unknown")
+
+    async def login_press(self, request):
+        body = await self._body(request, "index")
+        try:
+            index = int(body["index"])
+        except (TypeError, ValueError):
+            raise BadRequest("index must be a number") from None
+        pending = _console.pending_prompt()
+        if pending.get("kind") == "choice":
+            if not _console.submit_answer(str(index + 1), kind="choice"):
+                raise web.HTTPConflict(reason="no verification choice is waiting")
+        elif pending.get("kind") in ("resend", "code"):
+            # Button press while waiting for the code = send it again.
+            if not _console.submit_answer("resend", kind=pending["kind"]):
+                raise web.HTTPConflict(reason="no verification is waiting")
+        else:
+            raise web.HTTPConflict(reason="no verification button is waiting")
+        return _reply(200, state="verify")
+
+    async def login_email(self, request):
+        """Panel's "Enviar código por email": choose the email method
+        when TikTok lists options, otherwise resend the code."""
+        pending = _console.pending_prompt()
+        if pending.get("kind") == "choice":
+            buttons = _qrlogin.verify_state().get("buttons") or []
+            email = next((b for b in buttons if b.get("type") == "email"), None)
+            if email is None:
+                raise web.HTTPConflict(reason="email verification is not offered")
+            if not _console.submit_answer(str(int(email["i"]) + 1), kind="choice"):
+                raise web.HTTPConflict(reason="no verification choice is waiting")
+        elif pending.get("kind") in ("resend", "code"):
+            if not _console.submit_answer("resend", kind=pending["kind"]):
+                raise web.HTTPConflict(reason="no verification is waiting")
+        else:
+            raise web.HTTPConflict(reason="no email verification is waiting")
+        return _reply(200, state="verify")
 
     async def session_start(self, request):
         name = request.match_info["name"]

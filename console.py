@@ -6,7 +6,8 @@ import threading
 
 _lock = threading.Lock()
 _prompt = threading.Lock()
-_state: dict = {"started": False, "ended": False, "answer": None, "listener": None}
+_state: dict = {"started": False, "ended": False, "answer": None, "listener": None,
+                "prompt": "", "kind": ""}
 
 
 class Cancelled(Exception):
@@ -104,7 +105,34 @@ def _wait(answer: queue.Queue, stop: threading.Event | None) -> str:
         return line
 
 
-def ask(prompt: str, stop: threading.Event | None = None, hidden: bool = False) -> str:
+def pending_prompt() -> dict:
+    """What the login thread is waiting for, for the panel/API.
+
+    Only the prompt/kind are exposed, never an answer already typed.
+    """
+    with _lock:
+        return {"waiting": _state["answer"] is not None,
+                "prompt": _state.get("prompt") or "",
+                "kind": _state.get("kind") or ""}
+
+
+def submit_answer(line: str, kind: str | None = None) -> bool:
+    """Deliver an answer from the panel to a waiting ask().
+
+    The value goes straight to the waiting login thread: it is not
+    logged, stored, or echoed back. Returns False when nothing (or a
+    different kind of prompt) is waiting.
+    """
+    with _lock:
+        answer = _state["answer"]
+        if answer is None or (kind is not None and _state.get("kind") != kind):
+            return False
+    answer.put(str(line))
+    return True
+
+
+def ask(prompt: str, stop: threading.Event | None = None, hidden: bool = False,
+        kind: str = "") -> str:
     hidden = hidden and _is_terminal()
     while not _prompt.acquire(timeout=0.3):
         if stop and stop.is_set():
@@ -115,6 +143,8 @@ def ask(prompt: str, stop: threading.Event | None = None, hidden: bool = False) 
             if _state["ended"]:
                 raise EOFError("there is no terminal to type in")
             _state["answer"] = answer
+            _state["prompt"] = prompt
+            _state["kind"] = kind
         if hidden:
             _set_echo(False)
         if not _start() and hidden and os.name == "nt":
@@ -127,6 +157,8 @@ def ask(prompt: str, stop: threading.Event | None = None, hidden: bool = False) 
     finally:
         with _lock:
             _state["answer"] = None
+            _state["prompt"] = ""
+            _state["kind"] = ""
         if hidden:
             _set_echo(True)
             print()

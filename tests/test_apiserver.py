@@ -445,3 +445,42 @@ def test_login_qr_restarts_login(bot):
         assert (await r.json())["state"] == "qr"
         assert server._manager.login_restarts == 1
     serve(bot, scenario)
+
+
+def test_login_code_email_and_state(bot, monkeypatch):
+    console = mod("console")
+    qrlogin = mod("qrlogin")
+    submitted = []
+    monkeypatch.setattr(console, "pending_prompt",
+                        lambda: {"waiting": True, "prompt": "code", "kind": "code"})
+    monkeypatch.setattr(console, "submit_answer",
+                        lambda line, kind=None: submitted.append((line, kind)) or True)
+    monkeypatch.setattr(qrlogin, "verify_state", lambda: {
+        "state": "verify", "waiting": "code", "needs_code": True,
+        "buttons": [{"i": 0, "type": "email", "label": "email to g***@x.com"}]})
+
+    async def scenario(server, c):
+        r = await c.get("/api/login/state", headers=AUTH)
+        body = await r.json()
+        assert r.status == 200 and body["state"] == "verify"
+        assert body["verify"]["waiting"] == "code"
+        r = await c.post("/api/login/code", headers=AUTH, json={"code": "123456"})
+        assert r.status == 200
+        assert "123456" not in await r.text()
+        r = await c.post("/api/login/email", headers=AUTH, json={})
+        assert r.status == 200
+        r = await c.post("/api/login/code", headers=AUTH, json={"code": "12"})
+        assert r.status == 400
+    serve(bot, scenario)
+    assert submitted == [("123456", "code"), ("resend", "code")]
+
+
+def test_login_code_without_waiting_is_conflict(bot, monkeypatch):
+    console = mod("console")
+    monkeypatch.setattr(console, "submit_answer", lambda line, kind=None: False)
+
+    async def scenario(server, c):
+        r = await c.post("/api/login/code", headers=AUTH, json={"code": "123456"})
+        assert r.status == 409
+        assert "123456" not in await r.text()
+    serve(bot, scenario)
