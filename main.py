@@ -31,6 +31,7 @@ class BotManager:
         self._closing: set[asyncio.Task] = set()
         self._stopped: set[str] = set()
         self._login: asyncio.Task | None = None
+        self._login_stop: threading.Event | None = None
         self.on_event = None
 
     def running(self) -> list[str]:
@@ -87,13 +88,13 @@ class BotManager:
                 self.stop(other)
         self.start(name)
 
-    async def _add(self):
+    async def _add(self, stop: threading.Event):
         log.info("lttk", "starting QR login, type 'cancel' to leave it...")
-        stop = threading.Event()
         try:
             name = await asyncio.to_thread(qrlogin.run, None, stop)
         except asyncio.CancelledError:
             stop.set()
+            console.cancel_pending()
             log.info("lttk", "login cancelled")
             raise
         except Exception as e:
@@ -108,7 +109,40 @@ class BotManager:
         if self._login and not self._login.done():
             log.info("lttk", "there is already a QR waiting, type 'cancel' to leave it")
             return False
-        self._login = asyncio.create_task(self._add())
+        self._login_stop = threading.Event()
+        self._login = asyncio.create_task(self._add(self._login_stop))
+        return True
+
+    async def _cancel_login(self, timeout: float = 20) -> bool:
+        """Stop the login thread for real, including a stuck 2FA prompt.
+
+        The thread waits in console.ask() (resend/code prompt) or in a
+        poll loop; cancelling the asyncio task does not wake it, which
+        left the old prompt alive and no new QR was ever generated.
+        Setting stop + waking ask() ends it; only then a fresh login
+        may start (never two QR logins at once).
+        """
+        task = self._login
+        if not task or task.done():
+            self._login = None
+            self._login_stop = None
+            qrlogin._clear_verify()
+            console.cancel_pending()
+            return True
+        if self._login_stop is not None:
+            self._login_stop.set()
+        console.cancel_pending()
+        qrlogin._clear_verify()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            log.warn("lttk", "previous QR login still ending; not starting another yet")
+            return False
+        except asyncio.CancelledError:
+            pass
+        if self._login is task:
+            self._login = None
+            self._login_stop = None
         return True
 
     async def restart_login(self) -> bool:
@@ -121,30 +155,19 @@ class BotManager:
         """
         if any(c.status().get("connected") for c in self.clients.values()):
             return False
-        if self._login and not self._login.done():
-            self._login.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(self._login), timeout=5)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-        self._login = None
-        qrlogin._clear_verify()
+        if not await self._cancel_login():
+            return False
         return self.add()
 
-    async def delete_session_and_restart(self) -> list[str]:
+    async def delete_session_and_restart(self) -> list[str] | None:
         """Panel: delete the saved session and generate a fresh QR.
 
         Cancels any QR/verification login in progress, stops running
         clients, deletes only session/*.json, then starts a new QR
         login. Conversations and bridge/ATTO data are not touched.
         """
-        if self._login and not self._login.done():
-            self._login.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(self._login), timeout=5)
-            except (asyncio.CancelledError, asyncio.TimeoutError):
-                pass
-        self._login = None
+        if not await self._cancel_login():
+            return None
         for name in list(self.clients):
             self.stop(name)
         deleted = qrlogin.delete_sessions()
@@ -152,7 +175,13 @@ class BotManager:
         return deleted
 
     def cancel_add(self) -> bool:
-        return bool(self._login and self._login.cancel())
+        if not self._login or self._login.done():
+            return False
+        if self._login_stop is not None:
+            self._login_stop.set()
+        console.cancel_pending()
+        qrlogin._clear_verify()
+        return True
 
     async def watchdog(self):
         while True:

@@ -303,11 +303,14 @@ class ApiServer:
 
     async def login_qr(self, request):
         if not await self._manager.restart_login():
-            raise web.HTTPConflict(reason="already connected; no QR login needed")
+            raise web.HTTPConflict(reason="already connected or previous login still ending; wait and try again")
         return _reply(200, state="qr")
 
     async def login_delete_session(self, request):
         deleted = await self._manager.delete_session_and_restart()
+        if deleted is None:
+            raise web.HTTPConflict(
+                reason="previous login still ending; wait and try again")
         return _reply(200, state="qr", deleted=len(deleted))
 
     async def login_state(self, request):

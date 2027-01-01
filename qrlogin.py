@@ -372,6 +372,10 @@ def run(did: str | None = None, stop: threading.Event | None = None, account: st
             stop.wait(delay)
             delay = min(60, delay * 2)
             continue
+        except _console.Cancelled:
+            _clear_verify()
+            _log.info("qrlogin", "login cancelled from the panel")
+            return None
         except _TwoFAFailed:
             if stop.is_set():
                 return None
@@ -567,7 +571,13 @@ def _handle_2fa(opener, jar, passport_ticket: str, did: str, methods: list[dict]
                 r = _authenticate(3)
                 if r.get("message") != "success":
                     _log.error("qrlogin", f"2FA: error sending code: {_why(r)}")
-                    _set_verify(waiting="resend", error=_why(r), needs_code=True)
+                    why = _why(r)
+                    _set_verify(waiting="resend", error=why, needs_code=True,
+                                rate_limited=bool(method.get("is_rate_limited")) or any(
+                                    m in why.lower() for m in (
+                                        "maximum number of attempts", "rate limit",
+                                        "too many", "frequently", "frequency",
+                                        "try again later")))
                     answer = _ask("[qrlogin] type 'resend' to send the code again "
                                   "(or 'cancel'): ", stop, kind="resend")
                     if answer.lower() == "resend":

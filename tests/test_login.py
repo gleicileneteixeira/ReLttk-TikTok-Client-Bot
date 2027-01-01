@@ -388,3 +388,63 @@ def test_delete_sessions_only_session_files(sessions):
     assert (sessions / "keep.txt").exists()
     assert qr.verify_state() == {}
     assert qr.delete_sessions() == []
+
+
+def test_cancel_pending_acorda_prompt_resend_preso(monkeypatch):
+    # Pedir novo QR com prompt de reenvio preso: cancel_pending acorda
+    # o ask() com Cancelled e limpa resposta enfileirada velha.
+    monkeypatch.setattr(console, "_start", lambda: False)
+    monkeypatch.setitem(console._state, "queued", {"choice": "1"})
+    result = []
+
+    def run_ask():
+        try:
+            result.append(console.ask("resend: ", kind="resend"))
+        except console.Cancelled:
+            result.append("cancelled")
+
+    t = threading.Thread(target=run_ask)
+    t.start()
+    for _ in range(50):
+        if console.pending_prompt()["kind"] == "resend":
+            break
+        time.sleep(0.02)
+    assert console.cancel_pending() is True
+    t.join(2)
+    assert result == ["cancelled"]
+    assert console._state["queued"] == {}
+
+
+def test_restart_login_cancela_prompt_preso_e_inicia_outro(monkeypatch):
+    # Regressão 2027-01-01: prompt de reenvio 2FA preso desde 03:33,
+    # clicar Pedir novo QR à noite não gerava processo nenhum.
+    monkeypatch.setattr(console, "_start", lambda: False)
+    monkeypatch.setitem(console._state, "queued", {})
+    calls = []
+
+    def fake_run(did, stop):
+        calls.append(stop)
+        if len(calls) == 1:
+            try:
+                console.ask("type 'resend': ", stop, kind="resend")
+            except console.Cancelled:
+                return None
+        return None
+
+    monkeypatch.setattr(qr, "run", fake_run)
+    monkeypatch.setattr(main.qrlogin, "run", fake_run)
+
+    async def scenario():
+        bots = main.BotManager()
+        assert bots.add() is True
+        for _ in range(100):
+            if console.pending_prompt()["kind"] == "resend":
+                break
+            await asyncio.sleep(0.02)
+        assert console.pending_prompt()["kind"] == "resend"
+        assert await bots.restart_login() is True
+        await asyncio.wait_for(bots._login, timeout=5)
+
+    asyncio.run(scenario())
+    assert len(calls) == 2
+    assert calls[0].is_set() and not calls[1].is_set()

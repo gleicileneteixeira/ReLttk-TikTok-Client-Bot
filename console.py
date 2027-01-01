@@ -14,6 +14,9 @@ class Cancelled(Exception):
     pass
 
 
+_CANCEL = object()
+
+
 def _deliver(line: str | None):
     with _lock:
         if line is None:
@@ -100,6 +103,8 @@ def _wait(answer: queue.Queue, stop: threading.Event | None) -> str:
             if stop and stop.is_set():
                 raise Cancelled("cancelled") from None
             continue
+        if line is _CANCEL:
+            raise Cancelled("cancelled")
         if line is None:
             raise EOFError("there is no terminal to type in")
         return line
@@ -145,6 +150,24 @@ def submit_answer(line: str, kind: str | None = None) -> bool:
         if answer is None or (kind is not None and _state.get("kind") != kind):
             return False
     answer.put(str(line))
+    return True
+
+
+def cancel_pending() -> bool:
+    """Wake a waiting ask() with Cancelled (panel asked for a new QR).
+
+    Cancelling the asyncio task alone does not stop the login thread:
+    it is blocked in ask() inside to_thread and the await only returns
+    when the thread does, so the old verification prompt stayed alive
+    forever and no new QR process ever started. Also drops queued
+    panel answers so a stale 'resend' cannot leak into the next login.
+    """
+    with _lock:
+        _state["queued"] = {}
+        answer = _state["answer"]
+    if answer is None:
+        return False
+    answer.put(_CANCEL)
     return True
 
 
